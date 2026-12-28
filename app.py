@@ -1,101 +1,92 @@
+import math
+import pickle
 from pathlib import Path
 
-import joblib
 import pandas as pd
-import streamlit as st
+from flask import Flask, render_template_string, request
 
-st.set_page_config(page_title="House Price Estimator", page_icon="🏠", layout="centered")
+app = Flask(__name__)
 
-CURRENCY = "$"  # change this if your training prices were in another currency
+with open(Path(__file__).parent / "Linear.pkl", "rb") as f:
+    model = pickle.load(f)
 
-# ---------- Design: an architect's blueprint ----------
-st.markdown(
-    """
+# name (same as in training), label, min, max, step, example
+FIELDS = [
+    ("Square_Footage", "Area (sq ft)", 100, 20000, "1", 2000),
+    ("Num_Bedrooms", "Bedrooms", 0, 20, "1", 3),
+    ("Num_Bathrooms", "Bathrooms", 0, 20, "1", 2),
+    ("Year_Built", "Year built", 1900, 2026, "1", 2010),
+    ("Lot_Size", "Lot size", 0, 100, "any", 2.5),
+    ("Garage_Size", "Garage (cars)", 0, 10, "1", 1),
+    ("Neighborhood_Quality", "Neighbourhood quality (1 to 10)", 1, 10, "1", 7),
+]
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>House Price Prediction</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Josefin+Sans:wght@600;700&family=Nunito+Sans:wght@400;600&display=swap');
-
-.stApp {
-    background-color: #12355B;
-    background-image:
-        linear-gradient(rgba(255,255,255,.06) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255,255,255,.06) 1px, transparent 1px);
-    background-size: 28px 28px;
-}
-.stApp p, .stApp label { font-family: 'Nunito Sans', sans-serif; }
-h1, h3 { font-family: 'Josefin Sans', sans-serif !important; }
-
-[data-testid="stForm"] {
-    background: #163F69;
-    border: 2px solid #9CC4E8;
-    border-radius: 4px;
-    padding: 1.5rem;
-}
-.stFormSubmitButton button {
-    width: 100%;
-    background: #FFC857;
-    color: #12355B;
-    border: none;
-    border-radius: 4px;
-}
-.stFormSubmitButton button p { font-weight: 600; font-size: 1.05rem; }
-.stFormSubmitButton button:hover { background: #FFD980; color: #12355B; }
-
-.result {
-    margin-top: 1.5rem;
-    border: 2px solid #FFC857;
-    outline: 1px solid #FFC857;
-    outline-offset: 5px;
-    padding: 1.4rem;
-    text-align: center;
-}
-.result .price {
-    font-family: 'Josefin Sans', sans-serif;
-    font-size: clamp(2rem, 8vw, 3.2rem);
-    font-weight: 700;
-    color: #FFC857;
-}
+  :root { --sky:#dce9f2; --ink:#14324a; --brick:#a8432a; --paper:#fff; --line:#b8ccda; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--sky); color:var(--ink); font:16px/1.5 Figtree, sans-serif; padding:32px 16px; }
+  main { max-width:620px; margin:auto; }
+  .roof { background:var(--brick); color:#fff; text-align:center; padding:92px 24px 20px;
+          clip-path:polygon(50% 0, 100% 62%, 100% 100%, 0 100%, 0 62%); }
+  h1 { margin:0; font:800 clamp(1.7rem,6vw,2.5rem)/1.15 "Bricolage Grotesque", sans-serif; }
+  .house { background:var(--paper); padding:28px; border-bottom:10px solid var(--ink); }
+  form { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  label { font-weight:600; display:flex; flex-direction:column; justify-content:flex-end; gap:6px; }
+  input { width:100%; padding:11px; font:inherit; color:var(--ink); border:2px solid var(--line); border-radius:4px; }
+  input:focus, button:focus-visible { outline:3px solid var(--brick); outline-offset:1px; }
+  label:last-of-type, button { grid-column:1 / -1; }
+  button { padding:14px; border:0; border-radius:4px; background:var(--ink); color:#fff; font:600 1.05rem Figtree, sans-serif; cursor:pointer; }
+  button:hover { background:var(--brick); }
+  .result, .error { margin-top:20px; padding:18px; text-align:center; border:2px dashed var(--brick); }
+  .result strong { display:block; font:800 2.4rem "Bricolage Grotesque", sans-serif; overflow-wrap:anywhere; }
+  @media (max-width:480px) { form { grid-template-columns:1fr; } .house { padding:20px; } }
 </style>
-""",
-    unsafe_allow_html=True,
-)
+</head>
+<body>
+<main>
+  <header class="roof"><h1>House Price Prediction</h1></header>
+  <section class="house">
+    <form method="post">
+      {% for name, label, low, high, step, example in fields %}
+      <label>{{ label }}
+        <input type="number" name="{{ name }}" min="{{ low }}" max="{{ high }}" step="{{ step }}"
+               value="{{ values.get(name, example) }}" required>
+      </label>
+      {% endfor %}
+      <button type="submit">Predict price</button>
+    </form>
+    {% if price %}<div class="result" role="status">Estimated price<strong>{{ price }}</strong></div>{% endif %}
+    {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+  </section>
+</main>
+</body>
+</html>"""
 
 
-@st.cache_resource
-def load_model():
-    return joblib.load(Path(__file__).parent / "Linear.pkl")
+@app.route("/", methods=["GET", "POST"])
+def home():
+    price = error = None
+    if request.method == "POST":
+        try:
+            row = {}
+            for name, label, low, high, *_ in FIELDS:
+                value = float(request.form.get(name, ""))
+                if not math.isfinite(value) or not low <= value <= high:
+                    raise ValueError
+                row[name] = value
+            prediction = model.predict(pd.DataFrame([row]))[0]
+            price = f"{prediction:,.0f}"
+        except ValueError:
+            error = "Please fill every box with a number inside its allowed range."
+    return render_template_string(PAGE, fields=FIELDS, values=request.form, price=price, error=error)
 
 
-model = load_model()
-
-st.title("🏠 House Price Estimator")
-st.write("Enter the details of a house to estimate its price.")
-
-with st.form("house"):
-    left, right = st.columns(2)
-    with left:
-        sqft = st.number_input("Area (square feet)", 500, 5000, 2000, step=50)
-        bedrooms = st.number_input("Bedrooms", 1, 5, 3)
-        bathrooms = st.number_input("Bathrooms", 1, 3, 2)
-        year = st.number_input("Year built", 1950, 2022, 2000)
-    with right:
-        lot = st.number_input("Lot size (acres)", 0.5, 5.0, 2.0, step=0.1)
-        garage = st.number_input("Garage (number of cars)", 0, 2, 1)
-        quality = st.slider("Neighbourhood quality", 1, 10, 5)
-    submitted = st.form_submit_button("Estimate price")
-
-if submitted:
-    # Column names and order must match the training data
-    row = pd.DataFrame(
-        [[sqft, bedrooms, bathrooms, year, lot, garage, quality]],
-        columns=model.feature_names_in_,
-    )
-    price = model.predict(row)[0]
-
-    if price > 0:
-        st.markdown(
-            f'<div class="result">Estimated price'
-            f'<div class="price">{CURRENCY}{price:,.0f}</div></div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.warning("The model can't estimate this combination. Try a larger area or a newer year.")
+if __name__ == "__main__":
+    app.run(debug=False)
